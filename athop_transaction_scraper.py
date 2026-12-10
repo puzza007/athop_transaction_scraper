@@ -968,11 +968,16 @@ class ATHopScraper:
         except SlackApiError as e:
             logger.error(f"Mismatch notification failed: {e}")
 
-    def scrape_card(self, card_id: str, card_name: Optional[str] = None) -> int:
-        """Scrape transactions for a single card. Returns count of new transactions."""
+    def scrape_card(
+        self, card_id: str, card_name: Optional[str] = None
+    ) -> Optional[int]:
+        """Scrape transactions for a single card.
+
+        Returns the count of new transactions, or None if the fetch failed.
+        """
         transactions = self.fetch_transactions(card_id)
         if transactions is None:
-            return 0
+            return None
 
         # Sort transactions by datetime to ensure chronological order for notifications
         transactions.sort(key=lambda t: t.get("transactiondatetime", ""))
@@ -1030,10 +1035,23 @@ class ATHopScraper:
 
         # Scrape all cards
         total_new = 0
+        failed_cards = []
         for card_id, card_name in self.config.cards.items():
             logger.info(f"Scraping card: {card_id} ({card_name or 'unnamed'})")
             new_count = self.scrape_card(card_id, card_name)
-            total_new += new_count
+            if new_count is None:
+                failed_cards.append(card_id)
+            else:
+                total_new += new_count
+
+        if failed_cards:
+            # Drop the session so the next cycle logs in again rather than
+            # reusing one that is quietly failing
+            logger.warning(
+                f"Fetch failed for {len(failed_cards)} card(s); discarding session"
+            )
+            self.session = None
+            return False
 
         duration = (datetime.now(AUCKLAND_TZ) - start_time).total_seconds()
         logger.info(
@@ -1056,8 +1074,10 @@ class ATHopScraper:
             r = self.session.get(
                 f"https://at.govt.nz/hop/cards/{first_card_id}/transactions", timeout=10
             )
-            return r.status_code == 200
-        except requests.RequestException:
+            # An expired session still gets a 200, but with an HTML page
+            # instead of the JSON transaction list
+            return r.status_code == 200 and "Transactions" in r.json()
+        except (requests.RequestException, ValueError, TypeError):
             return False
 
     def run(self) -> None:
